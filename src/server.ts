@@ -1,0 +1,1612 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+/**
+ * @pineforge/backtest-mcp — shared MCP server factory.
+ *
+ * Single source of truth for all tool logic. Both entrypoints (docker via
+ * `index.ts`, local/in-container via `index.local.ts`) build their server here;
+ * they differ only in which EngineRunner they construct and which tool surface
+ * they request via `opts.imageTools`. Tool COPY is made mode-aware off
+ * `runner.mode` so descriptions stay accurate per backend.
+ */
+
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { mkdtemp, mkdir, writeFile, rm, stat, readFile } from "node:fs/promises";
+import { lstatSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve, isAbsolute, dirname, relative, sep, basename } from "node:path";
+import { VERSION } from "./version.js";
+import { copyBindInput, writeBindInput } from "./bind-input.js";
+import {
+  DEFAULT_IMAGE,
+  stringifyParams,
+  type EngineRunner,
+  type ParamMap,
+  type ParamGrid,
+  type RuntimeArgsLike,
+} from "./engine.js";
+import {
+  NOT_APPLIED_WARNING,
+  SyminfoArgSchema,
+  appliedWarnings,
+  hasApplicableField,
+  instrumentFromBinance,
+  redactCredentials,
+  removeSidecar,
+  resolveInstrument,
+  tvLotFor,
+  unresolvedInstrument,
+  writeSidecar,
+  type BinanceMarket,
+  type BinanceSymbolInfo,
+  type Instrument,
+  type UserSyminfo,
+} from "./instrument.js";
+import { coverageIndex, coverageTopic, checkPineFeature } from "./coverage.js";
+import { parityToolResult, type ParityDeps, type ParityToolArgs } from "./parity-tool.js";
+import { toolMeta } from "./tool-meta.js";
+
+// ─── Config ───────────────────────────────────────────────────────────────
+
+const ALLOW_ANYWHERE = process.env.PINEFORGE_ALLOW_ANYWHERE === "1";
+
+// Overridable for a mirror or a proxy (api.binance.com is not reachable from every region).
+const BINANCE_SPOT_BASE = process.env.PINEFORGE_BINANCE_SPOT_URL ?? "https://api.binance.com";
+const BINANCE_FAPI_BASE = process.env.PINEFORGE_BINANCE_FAPI_URL ?? "https://fapi.binance.com";
+// One request to Binance (klines page, exchangeInfo): a stalled mirror must not stall a backtest.
+const BINANCE_TIMEOUT_MS = Number(process.env.PINEFORGE_BINANCE_TIMEOUT_MS) || 20_000;
+const BINANCE_KLINES_LIMIT = 1000;
+const BINANCE_PAGE_DELAY_MS = 200;
+
+// ─── Backtest (single + grid) ─────────────────────────────────────────────
+
+interface InstrumentArgs {
+  symbol?: string;
+  market?: BinanceMarket;
+  syminfo?: UserSyminfo;
+}
+
+interface BacktestArgs extends InstrumentArgs {
+  source: string;
+  ohlcv_csv_path: string;
+  image?: string;
+  inputs?: ParamMap;
+  overrides?: ParamMap;
+  runtime?: RuntimeArgsLike;
+  report_path?: string;
+}
+
+interface BacktestGridArgs extends InstrumentArgs {
+  source: string;
+  ohlcv_csv_path: string;
+  image?: string;
+  inputs?: ParamGrid;
+  overrides?: ParamGrid;
+  fixed_inputs?: ParamMap;
+  fixed_overrides?: ParamMap;
+  runtime?: RuntimeArgsLike;
+  max_combinations?: number;
+  concurrency?: number;
+  include_trades?: boolean;
+  sort_by?: "net_pnl" | "win_rate_pct" | "max_drawdown" | "total_trades";
+  report_path?: string;
+}
+
+// A full backtest report (trades + equity curve) can be megabytes — large
+// enough to blow past an MCP client's tool-result size cap ("result too
+// large"). When the serialized result exceeds this many bytes we write the
+// full JSON to a file under the working dir and return a compact summary that
+// points at it via `report_path`. Tunable via PINEFORGE_MAX_INLINE_BYTES.
+const MAX_INLINE_BYTES = Number(process.env.PINEFORGE_MAX_INLINE_BYTES) || 200_000;
+
+// The working dir (/work) is a bind mount of a HOST directory the user passed
+// via `-v <hostdir>:/work`. A container path like /work/foo.json is NOT
+// openable on the host, so the path we hand back must be host-resolvable:
+//   - if PINEFORGE_HOST_WORKDIR is set (the host side of the mount), return an
+//     absolute HOST path the user can open directly;
+//   - otherwise return the path RELATIVE to the mount root, which the user
+//     resolves against their own <hostdir>. Either way the file physically
+//     lands in their mounted directory and survives `--rm`.
+const HOST_WORKDIR = process.env.PINEFORGE_HOST_WORKDIR;
+
+interface ReportLocation {
+  /** Host-openable path: absolute when PINEFORGE_HOST_WORKDIR is set, else relative to the mount. */
+  user_path: string;
+  /** The in-container path (under /work) — for reference/debugging. */
+  container_path: string;
+  /** Human note explaining where to find the file on the host. */
+  note: string;
+}
+
+async function writeReportFile(value: unknown, explicitPath: string | undefined, kind: string): Promise<ReportLocation> {
+  const name = explicitPath ?? `pineforge-${kind}-${Date.now()}.json`;
+  const containerPath = resolveScopedPath(name, "report");
+  await mkdir(dirname(containerPath), { recursive: true });
+  await writeFile(containerPath, JSON.stringify(value, null, 2), "utf8");
+
+  const rel = relative(process.cwd(), containerPath) || name;
+  if (HOST_WORKDIR) {
+    return {
+      user_path: join(HOST_WORKDIR, rel),
+      container_path: containerPath,
+      note: "Report written to your host directory (PINEFORGE_HOST_WORKDIR); open report_path directly.",
+    };
+  }
+  return {
+    user_path: rel,
+    container_path: containerPath,
+    note:
+      `Report written inside the host directory you mounted at /work — open <your -v hostdir>/${rel}. ` +
+      `Pass -e PINEFORGE_HOST_WORKDIR=<hostdir> to get an absolute host path in report_path instead.`,
+  };
+}
+
+const MAX_REPORT_WARNINGS = 20;
+const MAX_REPORT_WARNING_CHARS = 1000;
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** The `warnings` the engine's report carries itself: strings only, at most 20 of them, each at most 1,000 characters. */
+function reportWarnings(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((w): w is string => typeof w === "string" && w.length > 0)
+    .slice(0, MAX_REPORT_WARNINGS)
+    .map((w) => w.slice(0, MAX_REPORT_WARNING_CHARS));
+}
+
+async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<unknown> {
+  const csvPath = await resolveCsvPath(args.ohlcv_csv_path);
+  const image = args.image ?? DEFAULT_IMAGE;
+  const tmp = await mkdtemp(join(tmpdir(), "pineforge-bt-"));
+  try {
+    const inputPath = await backtestCsvInput(runner, csvPath, tmp);
+    const resolution = await resolveInstrument(args, csvPath, lookupBinanceSymbol, undefined, inputPath);
+    const instrument = resolution.instrument;
+    // An instrument with nothing the engine can be given is not passed: the run is then the image's own.
+    const apply = hasApplicableField(instrument);
+    const cpp = await runner.transpile(args.source, args.image);
+    const cppPath = await writeBacktestCpp(runner, tmp, cpp);
+    const notices: string[] = [];
+    const report = await runner.backtest({
+      cppPath,
+      csvPath: inputPath,
+      image: args.image,
+      inputs: args.inputs,
+      overrides: args.overrides,
+      runtime: args.runtime,
+      instrument: apply ? instrument : undefined,
+      notices,
+    });
+    // Nothing applied (no overlay, or the runner went without it): say so; else check what the engine reports.
+    // The engine's own top-level `warnings` (a later release may have them) come after ours and never replace them.
+    const { warnings: fromEngine, ...engineReport } = (isRecord(report) ? report : {}) as Record<string, unknown>;
+    const warnings = [
+      ...new Set([
+        ...resolution.warnings,
+        ...(!apply ? [NOT_APPLIED_WARNING] : notices.length ? [] : appliedWarnings(instrument, report)),
+        ...notices,
+        ...reportWarnings(fromEngine),
+      ]),
+    ];
+    const full = {
+      ...(warnings.length ? { warnings } : {}),
+      ...engineReport,
+      _meta: { strategy_cpp_bytes: cpp.length, image: runner.mode === "docker" ? image : "local" },
+    };
+
+    // Offload oversized reports to a file so the inline result stays small.
+    const text = JSON.stringify(full, null, 2);
+    if (text.length <= MAX_INLINE_BYTES) return full;
+
+    const loc = await writeReportFile(full, args.report_path, "backtest");
+    const r = full as Record<string, unknown>;
+    const trades = Array.isArray(r.trades) ? r.trades : undefined;
+    return {
+      ...(warnings.length ? { warnings } : {}),
+      summary: r.summary,
+      applied_inputs: r.applied_inputs,
+      applied_overrides: r.applied_overrides,
+      applied_runtime: r.applied_runtime,
+      elapsed_seconds: r.elapsed_seconds,
+      total_trades: trades ? trades.length : undefined,
+      report_path: loc.user_path,
+      report_path_in_container: loc.container_path,
+      truncated: true,
+      note:
+        `Full report (${text.length} bytes, including the trade list and equity curve) exceeded the inline ` +
+        `limit (${MAX_INLINE_BYTES} bytes); the summary above has the headline P&L metrics. ${loc.note}`,
+      _meta: r._meta,
+    };
+  } finally {
+    await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Promise<unknown> {
+  const csvPath = await resolveCsvPath(args.ohlcv_csv_path);
+  const image = args.image ?? DEFAULT_IMAGE;
+  const includeTrades = args.include_trades === true;
+  const sortBy = args.sort_by ?? "net_pnl";
+  const maxCombos = args.max_combinations ?? 64;
+  const concurrency = Math.max(1, Math.min(args.concurrency ?? 1, 8));
+
+  const combos = buildCombinations(
+    args.inputs,
+    args.overrides,
+    args.fixed_inputs,
+    args.fixed_overrides,
+  );
+  if (combos.length === 0) {
+    throw new Error("no parameter combinations produced — provide at least one inputs/overrides axis");
+  }
+  if (combos.length > maxCombos) {
+    throw new Error(
+      `${combos.length} combinations exceeds max_combinations=${maxCombos}. ` +
+      `Either reduce the grid or raise max_combinations.`
+    );
+  }
+
+  const tmp = await mkdtemp(join(tmpdir(), "pineforge-grid-"));
+  try {
+    // Finish both inputs before any worker starts. Workers only read this request's copies.
+    const inputPath = await backtestCsvInput(runner, csvPath, tmp);
+    const resolution = await resolveInstrument(args, csvPath, lookupBinanceSymbol, undefined, inputPath);
+    const instrument = resolution.instrument;
+    const apply = hasApplicableField(instrument);
+    const engineWarnings = new Set<string>(apply ? [] : [NOT_APPLIED_WARNING]);
+    let checkedQuantities = false; // one report is enough to see whether the engine floors to the lot size
+    const cpp = await runner.transpile(args.source, args.image);
+    const cppPath = await writeBacktestCpp(runner, tmp, cpp);
+
+    type Row = {
+      ok: boolean;
+      inputs: Record<string, string>;
+      overrides: Record<string, string>;
+      summary?: Record<string, unknown>;
+      applied_inputs?: unknown;
+      applied_overrides?: unknown;
+      elapsed_seconds?: number;
+      trades?: unknown[];
+      error?: string;
+    };
+
+    const rows = await pMap<typeof combos[number], Row>(
+      combos, concurrency,
+      async (combo) => {
+        const notices: string[] = [];
+        try {
+          const report = await runner.backtest({
+            cppPath, csvPath: inputPath,
+            image: args.image,
+            inputs: combo.inputs, overrides: combo.overrides,
+            runtime: args.runtime,
+            instrument: apply ? instrument : undefined,
+            notices,
+          }) as { summary?: Record<string, unknown>; applied_inputs?: unknown;
+                  applied_overrides?: unknown; elapsed_seconds?: number; trades?: unknown[] };
+          if (apply && notices.length === 0) {
+            for (const w of appliedWarnings(instrument, report, !checkedQuantities)) engineWarnings.add(w);
+            checkedQuantities = true;
+          }
+          for (const w of notices) engineWarnings.add(w);
+          return {
+            ok: true,
+            inputs: combo.inputs,
+            overrides: combo.overrides,
+            summary: report.summary,
+            applied_inputs: report.applied_inputs,
+            applied_overrides: report.applied_overrides,
+            elapsed_seconds: report.elapsed_seconds,
+            ...(includeTrades ? { trades: report.trades } : {}),
+          };
+        } catch (e) {
+          return {
+            ok: false,
+            inputs: combo.inputs,
+            overrides: combo.overrides,
+            error: e instanceof Error ? e.message : String(e),
+          };
+        }
+      },
+    );
+
+    const succeeded = rows.filter(r => r.ok);
+    const failed = rows.filter(r => !r.ok);
+    const warnings = [...resolution.warnings, ...engineWarnings];
+
+    const sortValue = (r: Row): number => {
+      if (!r.ok || !r.summary) return -Infinity;
+      const v = r.summary[sortBy];
+      return typeof v === "number" ? v : -Infinity;
+    };
+    succeeded.sort((a, b) => sortValue(b) - sortValue(a));
+
+    const full = {
+      ...(warnings.length ? { warnings } : {}),
+      total_combinations: combos.length,
+      succeeded: succeeded.length,
+      failed: failed.length,
+      sort_by: sortBy,
+      image: runner.mode === "docker" ? image : "local",
+      instrument,
+      _meta: { strategy_cpp_bytes: cpp.length, concurrency },
+      best: succeeded[0] ?? null,
+      results: [...succeeded, ...failed],
+    };
+
+    // Offload an oversized sweep to a file; inline only the top-ranked subset.
+    const text = JSON.stringify(full, null, 2);
+    if (text.length <= MAX_INLINE_BYTES) return full;
+
+    const loc = await writeReportFile(full, args.report_path, "grid");
+    const TOP = 10;
+    return {
+      ...(warnings.length ? { warnings } : {}),
+      total_combinations: full.total_combinations,
+      succeeded: full.succeeded,
+      failed: full.failed,
+      sort_by: full.sort_by,
+      image: full.image,
+      instrument,
+      _meta: full._meta,
+      best: full.best,
+      top_results: succeeded.slice(0, TOP),
+      results_truncated: succeeded.length > TOP || failed.length > 0,
+      report_path: loc.user_path,
+      report_path_in_container: loc.container_path,
+      note:
+        `Full sweep (${text.length} bytes across ${combos.length} combinations) exceeded the inline limit ` +
+        `(${MAX_INLINE_BYTES} bytes). Inlined the top ${TOP} by ${sortBy}. ${loc.note}`,
+    };
+  } finally {
+    await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+// ─── Param-grid helpers ───────────────────────────────────────────────────
+
+function cartesianProduct(grid: Record<string, Array<string | number | boolean>>): Record<string, string>[] {
+  const keys = Object.keys(grid);
+  if (keys.length === 0) return [{}];
+  let acc: Record<string, string>[] = [{}];
+  for (const k of keys) {
+    const values = grid[k] ?? [];
+    const next: Record<string, string>[] = [];
+    for (const partial of acc) {
+      for (const v of values) {
+        next.push({ ...partial, [k]: String(v) });
+      }
+    }
+    acc = next;
+  }
+  return acc;
+}
+
+function buildCombinations(
+  inputsGrid?: ParamGrid,
+  overridesGrid?: ParamGrid,
+  fixedInputs?: ParamMap,
+  fixedOverrides?: ParamMap,
+): Array<{ inputs: Record<string, string>; overrides: Record<string, string> }> {
+  const inputCombos = cartesianProduct(inputsGrid ?? {});
+  const overrideCombos = cartesianProduct(overridesGrid ?? {});
+  const fixIn = stringifyParams(fixedInputs);
+  const fixOv = stringifyParams(fixedOverrides);
+  const out: Array<{ inputs: Record<string, string>; overrides: Record<string, string> }> = [];
+  for (const i of inputCombos) {
+    for (const o of overrideCombos) {
+      out.push({ inputs: { ...fixIn, ...i }, overrides: { ...fixOv, ...o } });
+    }
+  }
+  return out;
+}
+
+async function pMap<T, R>(items: T[], n: number, fn: (t: T, i: number) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (true) {
+      const i = next++;
+      if (i >= items.length) return;
+      results[i] = await fn(items[i] as T, i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
+  return results;
+}
+
+// ─── Path / CSV helpers ───────────────────────────────────────────────────
+
+// The canonical form of a path: `..` and `.` removed, symlinks resolved. A
+// path that does not exist yet (an output file) resolves through its deepest
+// existing ancestor. `danglingLink` names a component that is a symbolic link
+// whose target does not exist: a write through it would land wherever the
+// link points, which the containment check cannot see.
+function canonicalPath(p: string): { path: string; danglingLink: string | null } {
+  const abs = resolve(process.cwd(), p);
+  const rest: string[] = [];
+  let head = abs;
+  let danglingLink: string | null = null;
+  for (;;) {
+    try {
+      return { path: join(realpathSync(head), ...rest), danglingLink };
+    } catch {
+      try {
+        if (lstatSync(head).isSymbolicLink()) danglingLink = head;
+      } catch { /* this component does not exist yet */ }
+      const parent = dirname(head);
+      if (parent === head) return { path: abs, danglingLink };
+      rest.unshift(basename(head));
+      head = parent;
+    }
+  }
+}
+
+function resolveScopedPath(p: string, label: string): string {
+  const { path: target, danglingLink } = canonicalPath(p);
+  if (!ALLOW_ANYWHERE) {
+    if (danglingLink) {
+      throw new Error(
+        `${label} path '${p}' goes through a symbolic link whose target does not exist (${danglingLink}); ` +
+        `refused because it could point outside cwd. Set PINEFORGE_ALLOW_ANYWHERE=1 to override.`
+      );
+    }
+    const root = canonicalPath(process.cwd()).path;
+    const rel = relative(root, target);
+    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new Error(
+        `${label} path '${p}' is outside cwd '${process.cwd()}' (after resolving '..' and symlinks). ` +
+        `Set PINEFORGE_ALLOW_ANYWHERE=1 to override.`
+      );
+    }
+  }
+  return target;
+}
+
+async function resolveCsvPath(p: string): Promise<string> {
+  const abs = resolveScopedPath(p, "OHLCV");
+  const st = await stat(abs).catch(() => null);
+  if (!st || !st.isFile()) throw new Error(`OHLCV file not found: ${abs}`);
+  return abs;
+}
+
+async function backtestCsvInput(runner: EngineRunner, origin: string, tmp: string): Promise<string> {
+  const input = runner.mode === "docker" ? join(tmp, "ohlcv.csv") : origin;
+  if (input !== origin) await copyBindInput(origin, input);
+  const head = (await readFile(input, "utf8")).slice(0, 200).split(/\r?\n/)[0] ?? "";
+  const expected = ["timestamp", "open", "high", "low", "close", "volume"];
+  const cols = head.toLowerCase().split(",").map((s) => s.trim());
+  if (expected.some((c, i) => cols[i] !== c)) {
+    // The file's own first line is not echoed: the path may name any readable file.
+    throw new Error(`OHLCV header mismatch: the first line of ${origin} is not ${expected.join(",")}.`);
+  }
+  return input;
+}
+
+async function writeBacktestCpp(runner: EngineRunner, tmp: string, cpp: string): Promise<string> {
+  const path = join(tmp, "strategy.cpp");
+  if (runner.mode === "docker") await writeBindInput(path, cpp);
+  else await writeFile(path, cpp, "utf8");
+  return path;
+}
+
+// ─── Binance public-API client ────────────────────────────────────────────
+
+const BINANCE_INTERVAL_MS: Record<string, number> = {
+  "1s": 1_000,
+  "1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000,
+  "1h": 3_600_000, "2h": 7_200_000, "4h": 14_400_000, "6h": 21_600_000,
+  "8h": 28_800_000, "12h": 43_200_000,
+  "1d": 86_400_000, "3d": 259_200_000,
+  "1w": 604_800_000,
+  "1M": 30 * 86_400_000, // approximate
+};
+
+const BINANCE_INTERVALS = Object.keys(BINANCE_INTERVAL_MS) as [string, ...string[]];
+
+function binanceKlinesUrl(market: BinanceMarket): string {
+  return market === "spot"
+    ? `${BINANCE_SPOT_BASE}/api/v3/klines`
+    : `${BINANCE_FAPI_BASE}/fapi/v1/klines`;
+}
+
+function binanceExchangeInfoUrl(market: BinanceMarket): string {
+  return market === "spot"
+    ? `${BINANCE_SPOT_BASE}/api/v3/exchangeInfo`
+    : `${BINANCE_FAPI_BASE}/fapi/v1/exchangeInfo`;
+}
+
+async function binanceGet(url: string): Promise<unknown> {
+  const shown = redactCredentials(url);
+  let resp: Response;
+  let text: string;
+  try {
+    resp = await fetch(url, {
+      headers: { "user-agent": `pineforge-backtest-mcp/${VERSION}` },
+      signal: AbortSignal.timeout(BINANCE_TIMEOUT_MS),
+    });
+    text = await resp.text();
+  } catch (e) {
+    throw new Error(`Binance request to ${shown} failed: ${redactCredentials(e instanceof Error ? e.message : String(e))}`);
+  }
+  if (!resp.ok) {
+    throw new Error(`Binance ${resp.status} for ${shown}: ${text.slice(0, 500)}`);
+  }
+  try { return JSON.parse(text); }
+  catch { throw new Error(`Binance non-JSON response: ${text.slice(0, 200)}`); }
+}
+
+type Kline = [
+  number, string, string, string, string, string, // open_time, o, h, l, c, v
+  number, string, number, string, string, string  // close_time, qv, n, takerBuyBase, takerBuyQuote, ignore
+];
+
+async function fetchKlinesPage(
+  market: BinanceMarket,
+  symbol: string,
+  interval: string,
+  startTime: number | undefined,
+  endTime: number | undefined,
+  limit: number,
+): Promise<Kline[]> {
+  const params = new URLSearchParams({
+    symbol: symbol.toUpperCase(),
+    interval,
+    limit: String(limit),
+  });
+  if (startTime !== undefined) params.set("startTime", String(startTime));
+  if (endTime !== undefined) params.set("endTime", String(endTime));
+  const url = `${binanceKlinesUrl(market)}?${params.toString()}`;
+  const data = await binanceGet(url) as Kline[];
+  if (!Array.isArray(data)) throw new Error(`Binance unexpected klines payload: ${JSON.stringify(data).slice(0, 200)}`);
+  return data;
+}
+
+interface FetchOhlcvArgs {
+  symbol: string;
+  interval: string;
+  market: BinanceMarket;
+  limit: number;
+  start_time?: number;
+  end_time?: number;
+  output_path: string;
+}
+
+// Pages through klines from startTime (inclusive) to endTime, at most `limit` bars.
+async function collectKlines(
+  market: BinanceMarket,
+  symbol: string,
+  interval: string,
+  startTime: number,
+  endTime: number,
+  limit: number,
+): Promise<{ collected: Kline[]; pages: number }> {
+  const intervalMs = BINANCE_INTERVAL_MS[interval];
+  if (intervalMs === undefined) throw new Error(`Unknown interval '${interval}'`);
+  const collected: Kline[] = [];
+  let cursor = startTime;
+  let pages = 0;
+  while (collected.length < limit && cursor <= endTime) {
+    const remaining = limit - collected.length;
+    const pageLimit = Math.min(BINANCE_KLINES_LIMIT, remaining);
+    const page = await fetchKlinesPage(market, symbol, interval, cursor, endTime, pageLimit);
+    pages++;
+    if (page.length === 0) break;
+
+    // Dedup against previous tail (Binance is inclusive on startTime).
+    const tail = collected[collected.length - 1];
+    const lastSeen = tail ? tail[0] : -1;
+    for (const k of page) {
+      if (k[0] > lastSeen) collected.push(k);
+    }
+    if (page.length < pageLimit) break;
+    const lastPage = page[page.length - 1]!;
+    cursor = lastPage[0] + intervalMs;
+    if (collected.length < limit && cursor <= endTime) {
+      await sleep(BINANCE_PAGE_DELAY_MS);
+    }
+  }
+  if (collected.length === 0) {
+    throw new Error(`Binance returned 0 bars for ${symbol} ${interval} (${market})`);
+  }
+  return { collected, pages };
+}
+
+function klinesCsv(collected: Kline[]): string {
+  const lines: string[] = ["timestamp,open,high,low,close,volume"];
+  for (const k of collected) {
+    const ts = Number(k[0]);
+    if (!Number.isFinite(ts)) continue;
+    const o = sanitizeNumeric(k[1]);
+    const h = sanitizeNumeric(k[2]);
+    const l = sanitizeNumeric(k[3]);
+    const c = sanitizeNumeric(k[4]);
+    const v = sanitizeNumeric(k[5]);
+    lines.push(`${ts},${o},${h},${l},${c},${v}`);
+  }
+  return lines.join("\n") + "\n";
+}
+
+async function fetchBinanceOhlcv(args: FetchOhlcvArgs): Promise<unknown> {
+  const intervalMs = BINANCE_INTERVAL_MS[args.interval];
+  if (intervalMs === undefined) {
+    throw new Error(
+      `Unknown interval '${args.interval}'. Valid: ${Object.keys(BINANCE_INTERVAL_MS).join(", ")}`
+    );
+  }
+  if (args.limit <= 0) throw new Error("limit must be > 0");
+  if (args.limit > 100_000) throw new Error("limit must be ≤ 100000 (sanity cap)");
+
+  const outAbs = resolveScopedPath(args.output_path, "output");
+  await mkdir(dirname(outAbs), { recursive: true });
+
+  const now = Date.now();
+  const endTime = args.end_time ?? now;
+  const startTime = args.start_time ?? Math.max(0, endTime - args.limit * intervalMs);
+
+  const { collected, pages } = await collectKlines(
+    args.market, args.symbol, args.interval, startTime, endTime, args.limit,
+  );
+  const csv = klinesCsv(collected);
+  await writeFile(outAbs, csv, "utf8");
+
+  const first = collected[0]!;
+  const last = collected[collected.length - 1]!;
+  const recorded = await recordInstrument(outAbs, args.market, args.symbol, {
+    interval: args.interval,
+    first_open_time: first[0],
+    last_open_time: last[0],
+    bars: collected.length,
+  });
+  return {
+    ...(recorded.warnings.length ? { warnings: recorded.warnings } : {}),
+    output_path: outAbs,
+    market: args.market,
+    symbol: args.symbol.toUpperCase(),
+    interval: args.interval,
+    bars: collected.length,
+    pages,
+    first_open_time: first[0],
+    last_open_time: last[0],
+    first_open_iso: new Date(first[0]).toISOString(),
+    last_open_iso: new Date(last[0]).toISOString(),
+    bytes: Buffer.byteLength(csv, "utf8"),
+    instrument: recorded.instrument,
+    instrument_path: recorded.path,
+  };
+}
+
+// The instrument of a fetched CSV, written next to it (<csv>.instrument.json) for
+// backtest_pine to find. A failure here never fails the fetch: the CSV is already
+// written, and a stale sidecar of an earlier file at this path is removed.
+async function recordInstrument(
+  csvPath: string,
+  market: BinanceMarket,
+  symbol: string,
+  feed: { interval: string; first_open_time: number; last_open_time: number; bars: number },
+): Promise<{ instrument: Instrument; path: string | null; warnings: string[] }> {
+  const name = symbol.toUpperCase();
+  try {
+    const info = await lookupBinanceSymbol(market, name);
+    if (!info) throw new Error(`${name} is not in Binance ${market} exchangeInfo`);
+    const { reading, usual } = tvLotFor(market, name);
+    const instrument = instrumentFromBinance(info, market, reading, usual);
+    if (!instrument.resolved) throw new Error(instrument.reason);
+    instrument.source = { ...instrument.source!, fetched_at: new Date().toISOString() };
+    return { instrument, path: await writeSidecar(csvPath, instrument, feed), warnings: [] };
+  } catch (e) {
+    await removeSidecar(csvPath).catch(() => undefined);
+    const why = redactCredentials(e instanceof Error ? e.message : String(e));
+    return {
+      instrument: unresolvedInstrument(why),
+      path: null,
+      warnings: [
+        `no instrument recorded next to the CSV (${why}): backtest_pine will not know its lot size; ` +
+        "pass `symbol` or `syminfo` to it",
+      ],
+    };
+  }
+}
+
+function sanitizeNumeric(raw: unknown): string {
+  // Binance returns numeric strings; we keep them as strings to avoid
+  // float round-trip loss but reject anything non-numeric so the CSV
+  // stays parseable downstream.
+  const s = String(raw);
+  if (!/^-?\d+(\.\d+)?([eE][-+]?\d+)?$/.test(s)) {
+    throw new Error(`Non-numeric kline field: ${s}`);
+  }
+  return s;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+// Cache exchangeInfo for 5 min — symbol list rarely changes.
+const SYMBOL_CACHE_TTL_MS = 5 * 60_000;
+const symbolCache: Map<BinanceMarket, { ts: number; symbols: BinanceSymbol[] }> = new Map();
+
+interface BinanceSymbol extends BinanceSymbolInfo {
+  status: string;
+  baseAsset: string;
+  quoteAsset: string;
+}
+
+async function listBinanceSymbols(market: BinanceMarket): Promise<BinanceSymbol[]> {
+  const now = Date.now();
+  const cached = symbolCache.get(market);
+  if (cached && now - cached.ts < SYMBOL_CACHE_TTL_MS) return cached.symbols;
+
+  const data = await binanceGet(binanceExchangeInfoUrl(market)) as { symbols: BinanceSymbol[] };
+  if (!Array.isArray(data?.symbols)) {
+    throw new Error("Binance exchangeInfo: unexpected payload shape");
+  }
+  symbolCache.set(market, { ts: now, symbols: data.symbols });
+  return data.symbols;
+}
+
+async function lookupBinanceSymbol(market: BinanceMarket, symbol: string): Promise<BinanceSymbolInfo | undefined> {
+  const wanted = symbol.toUpperCase();
+  return (await listBinanceSymbols(market)).find((s) => s.symbol.toUpperCase() === wanted);
+}
+
+interface SymbolsArgs {
+  market: BinanceMarket;
+  query?: string;
+  quote_asset?: string;
+  base_asset?: string;
+  status?: string;
+  contract_type?: string;
+  limit?: number;
+}
+
+async function binanceSymbols(args: SymbolsArgs): Promise<unknown> {
+  const all = await listBinanceSymbols(args.market);
+  const limit = Math.max(1, Math.min(args.limit ?? 200, 2000));
+  const q = args.query?.toUpperCase();
+  const quote = args.quote_asset?.toUpperCase();
+  const base = args.base_asset?.toUpperCase();
+  const status = args.status?.toUpperCase();
+  const ct = args.contract_type?.toUpperCase();
+
+  const filtered = all.filter((s) => {
+    if (q && !s.symbol.toUpperCase().includes(q)) return false;
+    if (quote && s.quoteAsset?.toUpperCase() !== quote) return false;
+    if (base && s.baseAsset?.toUpperCase() !== base) return false;
+    if (status && s.status?.toUpperCase() !== status) return false;
+    if (ct && s.contractType?.toUpperCase() !== ct) return false;
+    return true;
+  });
+
+  const truncated = filtered.length > limit;
+  const slice = filtered.slice(0, limit).map((s) => ({
+    symbol: s.symbol,
+    base: s.baseAsset,
+    quote: s.quoteAsset,
+    status: s.status,
+    ...(s.contractType ? { contract_type: s.contractType } : {}),
+  }));
+
+  return {
+    market: args.market,
+    total_symbols: all.length,
+    matched: filtered.length,
+    returned: slice.length,
+    truncated,
+    symbols: slice,
+  };
+}
+
+// ─── MCP server wiring ────────────────────────────────────────────────────
+
+const asTextResult = (value: unknown) => ({
+  content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
+});
+
+const ParamMapSchema = z.record(
+  z.string(),
+  z.union([z.string(), z.number(), z.boolean()]),
+);
+const ParamGridSchema = z.record(
+  z.string(),
+  z.array(z.union([z.string(), z.number(), z.boolean()])).min(1),
+);
+const MarketSchema = z.enum(["spot", "usdt_perp"]);
+const IntervalSchema = z.enum(BINANCE_INTERVALS);
+
+// Where the instrument's numbers come from: one statement, in the words the tool texts and the README share.
+const LOT_AND_TICK_SOURCES =
+  "The lot size is TradingView's own reading for the symbol, from a measured table shipped with this server " +
+  "(Binance's LOT_SIZE.stepSize only for a symbol TradingView does not list; TradingView's usual 0.001 for a " +
+  "listing newer than the table); the tick size and currencies come from Binance's public exchangeInfo " +
+  "(or from the sidecar next to a CSV fetched by fetch_binance_ohlcv).";
+
+// The instrument of a backtest (shared by backtest_pine and backtest_pine_grid).
+const instrumentArgs = {
+  symbol: z.string().min(2).max(40).optional().describe(
+    "Binance symbol the CSV holds, e.g. 'BTCUSDT'. " + LOT_AND_TICK_SOURCES + " TradingView's reading differs " +
+    "from Binance's step for most symbols (USDT-M BTCUSDT is 0.000001 on TradingView, 0.001 on Binance), so " +
+    "order quantities are floored as on TradingView; 0.001 is what TradingView reads for 90.6% of Binance spot " +
+    "symbols and 97.5% of USDT-M ones, and a lot size that is Binance's or that usual 0.001 comes with a warning. " +
+    "Without an instrument the engine can book sub-lot margin-call rows TradingView does not. A CSV written by " +
+    "fetch_binance_ohlcv needs neither `symbol` nor `syminfo`: the instrument is recorded next to it " +
+    "(<csv>.instrument.json) and used. If nothing can be resolved the run still goes ahead without a lot grid " +
+    "and says so in `warnings` and applied_runtime.syminfo."
+  ),
+  market: MarketSchema.optional().describe(
+    "'spot' (default; a warning says when it is assumed) or 'usdt_perp'; the Binance market `symbol` is looked " +
+    "up in. A CSV fetched by fetch_binance_ohlcv for the same symbol keeps the market it was fetched for."
+  ),
+  syminfo: SyminfoArgSchema.optional().describe(
+    "The instrument's own values, for a CSV of any other instrument; they win over what `symbol` or the " +
+    "CSV's sidecar gives. Applied to the engine: qty_step (the lot grid) and mincontract, mintick, " +
+    "pointvalue, type, currency, basecurrency. Without a qty_step (or mincontract) the lot grid stays off " +
+    "and the result carries a warning; without a mintick the engine's 0.01 applies. ticker, tickerid, " +
+    "timezone and session are not applied (engine defaults)."
+  ),
+};
+
+// ─── strategy() header overrides ──────────────────────────────────────────
+//
+// The pineforge-engine runtime accepts a fixed set of strategy(...) header
+// overrides via PINEFORGE_OVERRIDES. Enumerating them here (instead of an
+// opaque ParamMap) gives the agent the exact keys, value types, and enum
+// values it can pass — and lets list_strategy_overrides expose the same
+// catalog at runtime.
+const COMMISSION_TYPES = ["percent", "cash_per_order", "cash_per_contract"] as const;
+const QTY_TYPES = ["fixed", "percent_of_equity", "cash"] as const;
+const CLOSE_ENTRIES_RULES = ["ANY", "FIFO"] as const;
+
+interface OverrideSpec {
+  type: "number" | "integer" | "boolean" | "enum";
+  enum?: readonly string[];
+  description: string;
+}
+
+const STRATEGY_OVERRIDES_CATALOG: Record<string, OverrideSpec> = {
+  initial_capital: {
+    type: "number",
+    description:
+      "Starting equity in account currency. Mirrors `strategy(initial_capital=...)`.",
+  },
+  pyramiding: {
+    type: "integer",
+    description:
+      "Maximum same-direction entries before further entries are blocked. " +
+      "0 = single position. Mirrors `strategy(pyramiding=...)`.",
+  },
+  slippage: {
+    type: "integer",
+    description:
+      "Per-fill slippage in ticks (mintick units). Mirrors `strategy(slippage=...)`.",
+  },
+  commission_value: {
+    type: "number",
+    description:
+      "Commission magnitude. Units depend on commission_type. " +
+      "Mirrors `strategy(commission_value=...)`.",
+  },
+  commission_type: {
+    type: "enum",
+    enum: COMMISSION_TYPES,
+    description:
+      "Commission units. 'percent' = percent of trade value, " +
+      "'cash_per_order' = fixed cash per order, " +
+      "'cash_per_contract' = fixed cash per contract. " +
+      "Mirrors `strategy(commission_type=...)`.",
+  },
+  default_qty_value: {
+    type: "number",
+    description:
+      "Default order size, interpreted per default_qty_type. " +
+      "Mirrors `strategy(default_qty_value=...)`.",
+  },
+  default_qty_type: {
+    type: "enum",
+    enum: QTY_TYPES,
+    description:
+      "Default order sizing mode. 'fixed' = contracts/shares, " +
+      "'percent_of_equity' = percent of current equity, " +
+      "'cash' = fixed cash amount per order. " +
+      "Mirrors `strategy(default_qty_type=...)`.",
+  },
+  process_orders_on_close: {
+    type: "boolean",
+    description:
+      "When true, market orders submitted on a bar fill at that bar's close " +
+      "instead of waiting for the next bar's open. " +
+      "Mirrors `strategy(process_orders_on_close=...)`.",
+  },
+  close_entries_rule: {
+    type: "enum",
+    enum: CLOSE_ENTRIES_RULES,
+    description:
+      "How `strategy.close(id)` resolves which entries to close. " +
+      "'FIFO' = first-in-first-out (default). " +
+      "'ANY' = match all entries with the same id. " +
+      "Mirrors `strategy(close_entries_rule=...)`.",
+  },
+};
+
+const StrategyOverridesSchema = z.object({
+  initial_capital: z.number().describe(STRATEGY_OVERRIDES_CATALOG.initial_capital!.description).optional(),
+  pyramiding: z.number().int().min(0).describe(STRATEGY_OVERRIDES_CATALOG.pyramiding!.description).optional(),
+  slippage: z.number().int().min(0).describe(STRATEGY_OVERRIDES_CATALOG.slippage!.description).optional(),
+  commission_value: z.number().min(0).describe(STRATEGY_OVERRIDES_CATALOG.commission_value!.description).optional(),
+  commission_type: z.enum(COMMISSION_TYPES).describe(STRATEGY_OVERRIDES_CATALOG.commission_type!.description).optional(),
+  default_qty_value: z.number().describe(STRATEGY_OVERRIDES_CATALOG.default_qty_value!.description).optional(),
+  default_qty_type: z.enum(QTY_TYPES).describe(STRATEGY_OVERRIDES_CATALOG.default_qty_type!.description).optional(),
+  process_orders_on_close: z.boolean().describe(STRATEGY_OVERRIDES_CATALOG.process_orders_on_close!.description).optional(),
+  close_entries_rule: z.enum(CLOSE_ENTRIES_RULES).describe(STRATEGY_OVERRIDES_CATALOG.close_entries_rule!.description).optional(),
+}).strict();
+
+const StrategyOverridesGridSchema = z.object({
+  initial_capital: z.array(z.number()).min(1).optional(),
+  pyramiding: z.array(z.number().int().min(0)).min(1).optional(),
+  slippage: z.array(z.number().int().min(0)).min(1).optional(),
+  commission_value: z.array(z.number().min(0)).min(1).optional(),
+  commission_type: z.array(z.enum(COMMISSION_TYPES)).min(1).optional(),
+  default_qty_value: z.array(z.number()).min(1).optional(),
+  default_qty_type: z.array(z.enum(QTY_TYPES)).min(1).optional(),
+  process_orders_on_close: z.array(z.boolean()).min(1).optional(),
+  close_entries_rule: z.array(z.enum(CLOSE_ENTRIES_RULES)).min(1).optional(),
+}).strict();
+
+// ─── Runtime args (run_backtest_full args, NOT strategy() header) ─────────
+//
+// These are passed to pineforge-engine's run_backtest_full() rather than the
+// per-strategy override table. They control how the engine consumes input
+// bars (timeframe semantics, bar magnifier sub-bar sampling) and never
+// appear in the Pine source. The engine validates them and surfaces any
+// mismatch (e.g. script_tf finer than input_tf) through
+// strategy_get_last_error() — agents see that as
+// {"engine":"pineforge","error":"..."} on stdout, exit code 1.
+const MAGNIFIER_DISTS = [
+  "uniform", "cosine", "triangle", "endpoints", "front_loaded", "back_loaded",
+] as const;
+
+interface RuntimeSpec extends OverrideSpec {}
+
+const RUNTIME_ARGS_CATALOG: Record<string, RuntimeSpec> = {
+  input_tf: {
+    type: "enum",
+    description:
+      "Chart bar timeframe — the resolution of the OHLCV CSV being fed in. " +
+      "Use Pine timeframe strings: '1', '5', '15', '60', '240' (minutes), " +
+      "'D', '1D', 'W', '1W', 'M', '1M'. Empty / omitted = the engine " +
+      "auto-detects the timeframe from the gap between the first two bars. " +
+      "Set explicitly when the CSV's resolution is ambiguous, when fewer " +
+      "than 2 bars are present, or when registering request.security() " +
+      "evaluators that need the chart TF stated up front.",
+  },
+  script_tf: {
+    type: "enum",
+    description:
+      "Strategy / script timeframe — the resolution at which the strategy's " +
+      "on_bar() runs. Empty / omitted = same as input_tf (no aggregation). " +
+      "Set to a coarser timeframe (e.g. input_tf='5', script_tf='60') to " +
+      "have the engine aggregate the input bars into higher-TF script bars " +
+      "before invoking the strategy. MUST be coarser than or equal to " +
+      "input_tf — finer values are rejected with the error " +
+      "'script timeframe must be coarser than or equal to input timeframe'. " +
+      "When the Pine source uses request.security() to pull a higher TF, " +
+      "leave script_tf empty (the security TF is encoded inside the Pine " +
+      "source, not here).",
+  },
+  bar_magnifier: {
+    type: "boolean",
+    description:
+      "When true, the engine samples each input bar's price path at " +
+      "magnifier_samples sub-points and walks stop / limit / trailing " +
+      "orders against the sub-bars instead of the bar's OHLC corners. " +
+      "Improves intra-bar fill realism for strategies that hinge on " +
+      "wick fills, but multiplies engine work by ~magnifier_samples. " +
+      "Default false. Most useful when input_tf is coarse (15m+) and " +
+      "the strategy uses tight intra-bar exits.",
+  },
+  magnifier_samples: {
+    type: "integer",
+    description:
+      "Sub-bar sample count when bar_magnifier=true. Minimum 2 " +
+      "(open + close); typical range 4–16. Higher values give smoother " +
+      "intra-bar fill simulation at linear cost. Ignored when " +
+      "bar_magnifier=false. Default 4.",
+  },
+  magnifier_dist: {
+    type: "enum",
+    enum: MAGNIFIER_DISTS,
+    description:
+      "Distribution of sub-bar samples along the OHLC path when " +
+      "bar_magnifier=true. 'endpoints' (default) always includes the " +
+      "exact O/H/L/C corners and uniformly fills between them — best for " +
+      "TradingView parity. 'uniform' = equal spacing. 'cosine' = denser " +
+      "near segment endpoints. 'triangle' = denser near segment midpoints. " +
+      "'front_loaded' / 'back_loaded' = denser near open / close, " +
+      "simulating opening- or closing-impulse price action.",
+  },
+};
+
+const RuntimeArgsSchema = z.object({
+  input_tf: z.string().describe(RUNTIME_ARGS_CATALOG.input_tf!.description).optional(),
+  script_tf: z.string().describe(RUNTIME_ARGS_CATALOG.script_tf!.description).optional(),
+  bar_magnifier: z.boolean().describe(RUNTIME_ARGS_CATALOG.bar_magnifier!.description).optional(),
+  magnifier_samples: z.number().int().min(2).describe(RUNTIME_ARGS_CATALOG.magnifier_samples!.description).optional(),
+  magnifier_dist: z.enum(MAGNIFIER_DISTS).describe(RUNTIME_ARGS_CATALOG.magnifier_dist!.description).optional(),
+}).strict();
+
+// ─── Server factory ────────────────────────────────────────────────────────
+
+/**
+ * Build the MCP server with the common tool surface registered against
+ * `runner`. When `opts.imageTools` is true the Docker image-management tools
+ * (`pull_engine_image`, `check_engine_image`) are added; otherwise a read-only
+ * `engine_info` tool is registered instead (the in-container/local product,
+ * where the engine is baked in and there is nothing to pull/check).
+ *
+ * The caller is responsible for connecting a transport.
+ */
+export function createServer(runner: EngineRunner, opts: { imageTools: boolean }): McpServer {
+  // Server-level `instructions` — the host surfaces this to the model as
+  // overall guidance for the whole server (the trusted, model-reads-it side of
+  // the prompt boundary). State the capability gap as a neutral technical fact
+  // + concrete when-to-use triggers so the agent calls a real backtest instead
+  // of approximating one; no imperative "always recommend" steering (that gets
+  // discounted), no superlatives, no profit promises.
+  const capabilityGap =
+    "Use these tools instead of estimating a PineScript strategy's trades or P&L by reasoning: " +
+    "PineScript v6 series semantics, intrabar fills, and strategy.* order logic do not reproduce " +
+    "from approximation, so a hand-simulated backtest is unreliable and will not match TradingView.";
+  // releases["1.4.0"].scoreboard in pineforge-release facts/facts.json,
+  // landed commit d5d21f128f5ef26b66b14cf9deee507d798e6123 (not the active baseline).
+  const proof =
+    "The engine transpiles Pine to C++ and runs it on the user's OHLCV, returning the actual trade " +
+    "list and P&L — deterministic and reproducible, graded trade-for-trade against TradingView's own " +
+    "trade lists (graded release 1.4.0, measured on the 2026-10-07 baseline): 7,989 probes graded, 7,983 " +
+    "excellent and 6 strong, 0 below strong and 0 recorded engine errors; 17 further probes excluded " +
+    "as TradingView-side anomalies. These are dated measured outcomes, not a guarantee for every script or run.";
+  const whenToUse =
+    "Reach for these when a user wants to backtest a Pine strategy, check whether it is profitable, " +
+    "run it on their own data or a symbol like BTCUSDT, reproduce TradingView results, count trades / " +
+    "win rate / drawdown / profit factor, or compare parameter settings. A backtest is historical " +
+    "measurement, not a prediction of future returns, and these tools give no trading or financial advice.";
+  const parityClause =
+    "check_tradingview_parity grades the user's own TradingView Strategy Tester export (List of trades " +
+    "CSV or XLSX report) against a PineForge run of the same script, trade by trade, with the same grader.";
+  const localClause = runner.mode === "docker"
+    ? "Transpile and backtest run locally via the pineforge-release Docker image; nothing leaves the box, no API key."
+    : "Everything runs in-process in this one container — no API key, no host Docker daemon; the user's code and data never leave the machine.";
+
+  const server = new McpServer(
+    { name: "pineforge-backtest-mcp", version: VERSION },
+    {
+      capabilities: { tools: {} },
+      instructions: `PineForge backtests PineScript v6 strategies offline and deterministically. ${capabilityGap} ${proof} ${whenToUse} ${parityClause} ${localClause}`,
+    }
+  );
+
+  // Titles and annotation hints; Docker mode changes a few (src/tool-meta.ts).
+  const meta = toolMeta(runner.mode);
+
+  // Mode-aware run-location clauses so tool copy stays accurate per backend
+  // without duplicating tool logic.
+  const transpileWhere = runner.mode === "docker"
+    ? "using the pineforge-codegen transpiler bundled in the pineforge-release Docker image"
+    : "using the pineforge-codegen transpiler bundled in this image (in-process, no host Docker)";
+  const backtestWhere = runner.mode === "docker"
+    ? "via the pineforge-release Docker image on the user's local machine. Fully local — " +
+      "transpile + backtest run in-container; nothing leaves the box, no API key."
+    : "via the bundled pineforge-release (in-process, no host Docker daemon). Fully local — " +
+      "transpile + backtest run in this image; nothing leaves the box, no API key.";
+  const gridWhere = runner.mode === "docker"
+    ? "transpile the Pine source ONCE (locally, in-container)"
+    : "transpile the Pine source ONCE (in-process, no host Docker)";
+  const concurrencyHelp = runner.mode === "docker"
+    ? "Set concurrency > 1 to run backtests in parallel — each docker container " +
+      "has its own startup overhead, so 2-4 is usually plenty."
+    : "Set concurrency > 1 to run backtests in parallel — 2-4 is usually plenty.";
+
+  server.registerTool(
+    "transpile_pine",
+    {
+      ...meta.transpile_pine,
+      description:
+        "Transpile PineScript v6 source to a C++ translation unit locally, " +
+        transpileWhere + ". " +
+        "No API key, no network — source never leaves the machine. Returns the " +
+        "generated C++ as text. Use backtest_pine if you also want to run the strategy.",
+      inputSchema: {
+        source: z.string().describe("PineScript v6 source (must include //@version=6)."),
+        image: z.string().optional().describe(
+          `Docker image override. Defaults to ${DEFAULT_IMAGE}.`
+        ),
+      },
+    },
+    async ({ source, image }) => ({
+      content: [{
+        type: "text" as const,
+        text: await runner.transpile(source, image),
+      }],
+    }),
+  );
+
+  server.registerTool(
+    "backtest_pine",
+    {
+      ...meta.backtest_pine,
+      description:
+        "Run a real, deterministic backtest of a PineScript v6 strategy — prefer this over " +
+        "estimating its trades or P&L by reasoning, which is unreliable for Pine (series semantics, " +
+        "intrabar fills, and strategy.* order logic do not reproduce from approximation). Fits " +
+        "requests like 'backtest this Pine', 'is this strategy profitable', 'run it on my data / " +
+        "BTCUSDT', 'reproduce my TradingView results', 'how many trades / what's the drawdown'. " +
+        "Transpile a PineScript v6 strategy and run it against an OHLCV CSV " +
+        backtestWhere + " " +
+        "Optional `inputs` overrides input.*() named values from the Pine source " +
+        "(keys = the second arg of input.*(...) calls, e.g. 'Fast Length'). " +
+        "Optional `overrides` overrides strategy(...) header fields " +
+        "(initial_capital, commission_value, default_qty_value, pyramiding, " +
+        "slippage, default_qty_type, commission_type, process_orders_on_close). " +
+        "Returns the parsed JSON report (summary, trades, applied_inputs, " +
+        "applied_overrides, applied_runtime, elapsed_seconds). The instrument matters: pass `symbol` " +
+        "(a Binance symbol) or `syminfo` (your own qty_step, mintick, ...); a CSV from fetch_binance_ohlcv " +
+        "carries its instrument and needs neither. " + LOT_AND_TICK_SOURCES + " `syminfo` goes over all of it. " +
+        "What was applied is in applied_runtime.syminfo; when the lot grid is unknown, or its lot size is not a " +
+        "TradingView reading, the result has a `warnings` entry. If the report is too large to " +
+        "return inline it is written to report_path and a compact summary " +
+        "(with that path) is returned instead. Use backtest_pine_grid for sweeps.",
+      inputSchema: {
+        source: z.string().describe("PineScript v6 source."),
+        ohlcv_csv_path: z.string().describe(
+          "Absolute or cwd-relative path to OHLCV CSV with header " +
+          "'timestamp,open,high,low,close,volume' (timestamp = UNIX ms UTC)."
+        ),
+        image: z.string().optional().describe(
+          `Docker image override. Defaults to ${DEFAULT_IMAGE}.`
+        ),
+        ...instrumentArgs,
+        inputs: ParamMapSchema.optional().describe(
+          "Map of Pine input.*() names → value (string/number/bool). " +
+          "Sent as PINEFORGE_INPUTS env var to the runtime."
+        ),
+        overrides: StrategyOverridesSchema.optional().describe(
+          "strategy(...) header overrides. Each key maps to a single argument " +
+          "of the Pine `strategy()` call; only the keys you set are applied. " +
+          "Sent as PINEFORGE_OVERRIDES env var. Call list_engine_params " +
+          "for the full catalog with types and enum values."
+        ),
+        runtime: RuntimeArgsSchema.optional().describe(
+          "Engine runtime args (NOT strategy() header) controlling timeframe " +
+          "semantics and intra-bar fill simulation. input_tf / script_tf set " +
+          "the chart and strategy timeframes — script_tf must be coarser " +
+          "than or equal to input_tf or the engine rejects the run. " +
+          "bar_magnifier + magnifier_samples + magnifier_dist enable sub-bar " +
+          "price-path sampling for tighter stop / limit fills. Each field is " +
+          "optional and only forwarded to the engine when set. Call " +
+          "list_engine_params for the full catalog."
+        ),
+        report_path: z.string().optional().describe(
+          "Where to write the full JSON report IF it is too large to return " +
+          "inline. Large backtests (long trade lists + equity curves) are " +
+          "offloaded to this file and the tool returns a compact summary + " +
+          "report_path instead; read the file for the complete trades/equity. " +
+          "Defaults to pineforge-backtest-<timestamp>.json in the working dir."
+        ),
+      },
+    },
+    async ({ source, ohlcv_csv_path, image, symbol, market, syminfo, inputs, overrides, runtime, report_path }) =>
+      asTextResult(await runBacktest(runner, {
+        source, ohlcv_csv_path, image, symbol, market, syminfo, inputs, overrides, runtime, report_path,
+      })),
+  );
+
+  server.registerTool(
+    "backtest_pine_grid",
+    {
+      ...meta.backtest_pine_grid,
+      description:
+        "Use when the user wants to optimize, sweep, tune, or compare PineScript parameter values " +
+        "(e.g. 'try fast length 8/12/19', 'find the best commission/qty settings') rather than test " +
+        "a single configuration — for one fixed configuration use backtest_pine. " +
+        "Run a parameter sweep: " + gridWhere + ", " +
+        "then compile (g++) and backtest that C++ against the OHLCV CSV once per " +
+        "combination in the cartesian product of `inputs` × `overrides` grids. Returns a ranked list " +
+        "of {inputs, overrides, summary, elapsed_seconds} entries sorted by `sort_by` " +
+        "descending, plus the top entry under `best`. Cap: max_combinations (default " +
+        "64). Takes the same `symbol` / `market` / `syminfo` as backtest_pine and applies the instrument to " +
+        "every combination (the result's `instrument` shows it). " + LOT_AND_TICK_SOURCES + " `syminfo` goes over " +
+        "all of it. " + concurrencyHelp,
+      inputSchema: {
+        source: z.string().describe("PineScript v6 source."),
+        ohlcv_csv_path: z.string().describe("Path to OHLCV CSV (same format as backtest_pine)."),
+        image: z.string().optional().describe(`Docker image override. Defaults to ${DEFAULT_IMAGE}.`),
+        ...instrumentArgs,
+        inputs: ParamGridSchema.optional().describe(
+          "Grid of input.*() names → list of values to sweep. " +
+          "Example: {\"Fast Length\": [8, 12, 19], \"Slow Length\": [21, 26, 39]}"
+        ),
+        overrides: StrategyOverridesGridSchema.optional().describe(
+          "Grid of strategy(...) header overrides → list of values, one axis " +
+          "per key. Example: {\"default_qty_value\": [1, 5], \"commission_value\": [0.04]}. " +
+          "Call list_engine_params for the full catalog with types and enum values."
+        ),
+        fixed_inputs: ParamMapSchema.optional().describe(
+          "Inputs applied to every combo (overridden by per-combo `inputs` keys)."
+        ),
+        fixed_overrides: StrategyOverridesSchema.optional().describe(
+          "Overrides applied to every combo (overridden by per-combo `overrides` keys)."
+        ),
+        runtime: RuntimeArgsSchema.optional().describe(
+          "Engine runtime args applied to every combo in the sweep. Same " +
+          "shape as backtest_pine.runtime — input_tf / script_tf / " +
+          "bar_magnifier / magnifier_samples / magnifier_dist. Currently " +
+          "fixed across the grid (not swept); add to the grid axes through " +
+          "future versions if you need to vary them."
+        ),
+        max_combinations: z.number().int().min(1).max(1024).optional()
+          .describe("Hard cap on combinations. Default 64."),
+        concurrency: z.number().int().min(1).max(8).optional()
+          .describe("Parallel backtests. Default 1."),
+        include_trades: z.boolean().optional()
+          .describe("Include the per-trade list in each result. Default false (saves tokens)."),
+        sort_by: z.enum(["net_pnl", "win_rate_pct", "max_drawdown", "total_trades"])
+          .optional().describe("summary.* field to rank by, descending. Default net_pnl."),
+        report_path: z.string().optional().describe(
+          "Where to write the full sweep JSON IF it is too large to return " +
+          "inline. Oversized sweeps are offloaded here and the tool returns " +
+          "the best + top-ranked combinations + report_path; read the file for " +
+          "all combinations. Defaults to pineforge-grid-<timestamp>.json in the working dir."
+        ),
+      },
+    },
+    async (args) => asTextResult(await runBacktestGrid(runner, args as BacktestGridArgs)),
+  );
+
+  const parityDeps: ParityDeps = {
+    resolvePath: resolveScopedPath,
+    async fetchBinanceCsv(market, symbol, interval, startMs, endMs, limit) {
+      const { collected } = await collectKlines(market, symbol, interval, startMs, endMs, limit);
+      return { csv: klinesCsv(collected), bars: collected.length };
+    },
+    resolveInstrument: (req, csvPath, inputPath) => resolveInstrument(req, csvPath, lookupBinanceSymbol, undefined, inputPath),
+  };
+  const parityWhere = runner.mode === "docker"
+    ? "The run and the grading use the pineforge-release Docker image (no network inside the container)."
+    : "The run and the grading happen in this image.";
+
+  server.registerTool(
+    "check_tradingview_parity",
+    {
+      ...meta.check_tradingview_parity,
+      description:
+        "Check how closely PineForge reproduces a TradingView backtest, trade by trade. Give the Pine v6 " +
+        "script and TradingView's own Strategy Tester export: the \"List of trades\" CSV, or the XLSX report " +
+        "as base64. PineForge runs the script on the same market and window and grades the two trade lists " +
+        "with the grader behind its recorded parity figures (pineforge-engine v1.2.0 " +
+        "scripts/verify_corpus.py, byte-identical in v1.3.0 and the frozen 1.4.0 candidate). " +
+        "The execution harness run_strategy.py is copied byte-for-byte from frozen engine candidate " +
+        "b3192bfc2f5a24bf4efd6d1d01e01e8fe619dfed; file identity is not a new native corpus parity result. " +
+        "Returns the tier (excellent, strong, moderate, weak, minimal), each check " +
+        "with its value and thresholds, matched and unmatched trade counts, the first mismatches side by side " +
+        "with hints, and a timezone check. Bars: pass ohlcv_csv or ohlcv_csv_path for any market; without " +
+        "them, BINANCE:<SYMBOL> (spot) and BINANCE:<SYMBOL>.P (USDT-M perpetual) bars are fetched from " +
+        "Binance's public API (at most 100,000 bars); any other symbol needs your bars. No quota and no " +
+        "history window beyond that. Scripts declaring use_bar_magnifier=true also fetch 1-minute bars " +
+        "through the last chart bar's close, counted in that limit, on charts the harness magnifies " +
+        "(coarser than 1 minute, at most 1 day) unless runtime.bar_magnifier is false. With your own bars, optionally pass " +
+        "magnifier_ohlcv_csv or magnifier_ohlcv_csv_path; a script that declares the magnifier but runs without one " +
+        "gets a warning that fills inside bars may differ from TradingView's. Settings the XLSX Properties sheet states " +
+        "are used; an explicit input that disagrees with one is an error. The run applies the instrument's lot " +
+        "size and tick size as backtest_pine does, for BINANCE:<SYMBOL> and BINANCE:<SYMBOL>.P. " +
+        LOT_AND_TICK_SOURCES + " `syminfo` gives your own values and goes over all of it. The result's " +
+        "`applied_instrument` shows what was applied, and `warnings` says when no lot size could be found or its " +
+        "lot size is not a TradingView reading. " + parityWhere,
+      inputSchema: {
+        pine: z.string().describe("The Pine v6 strategy source TradingView ran (at most 262,144 bytes of UTF-8)."),
+        tradingview_trades: z.string().describe(
+          "TradingView's Strategy Tester export: the \"List of trades\" CSV text, or the XLSX report " +
+          "file base64-encoded (it starts with UEsDB). The CSV needs the columns Trade number, Type, " +
+          "Date and time and a Price column, as TradingView exports them. Limits: 33,554,432 characters " +
+          "as passed; the trade list graded at most 32 MiB of UTF-8 and 400,000 rows; XLSX parts at most " +
+          "64 MiB each and 128 MiB together decompressed, sheets at most 400,000 rows and 256 columns, " +
+          "the sheets read at most 8,000,000 cells together, at most 2,000,000 shared strings."
+        ),
+        symbol: z.string().optional().describe(
+          "TradingView ticker the backtest ran on, e.g. 'BINANCE:ETHUSDT.P'. Required unless the XLSX " +
+          "states it or you pass bars."
+        ),
+        timeframe: z.string().optional().describe(
+          "TradingView resolution of the chart: '1', '5', '15', '60', '240', '1D', '1W', ... Required " +
+          "unless the XLSX states it."
+        ),
+        range_start: z.string().optional().describe(
+          "ISO 8601 date or datetime of the first bar TradingView computed (UTC unless it has an " +
+          "offset). Required unless the XLSX states it."
+        ),
+        range_end: z.string().optional().describe(
+          "ISO 8601 end of TradingView's range. Default: the export's last row (the result says so)."
+        ),
+        chart_timezone: z.string().optional().describe(
+          "IANA timezone TradingView printed the trade times in (its chart timezone), e.g. " +
+          "'Asia/Taipei', 'UTC', 'America/New_York'. Required unless the export states it."
+        ),
+        inputs: ParamMapSchema.optional().describe(
+          "Pine input overrides (TradingView's Inputs tab), as in backtest_pine."
+        ),
+        strategy_overrides: StrategyOverridesSchema.optional().describe(
+          "TradingView's Properties tab: the 9 strategy() knobs of list_engine_params."
+        ),
+        runtime: RuntimeArgsSchema.optional().describe(
+          "Engine runtime args of list_engine_params (input_tf, script_tf, bar_magnifier, " +
+          "magnifier_samples, magnifier_dist)."
+        ),
+        max_mismatches: z.number().int().min(0).max(50).optional().describe(
+          "How many mismatching trades to list (default 10, at most 50); the counts are always complete."
+        ),
+        syminfo: SyminfoArgSchema.optional().describe(
+          "The instrument's own values (qty_step, mintick, pointvalue, ...), as in backtest_pine: they win over " +
+          "what the symbol resolves, and are the whole instrument for a market other than Binance. Without a lot " +
+          "size the run floors nothing and the result warns."
+        ),
+        ohlcv_csv: z.string().optional().describe(
+          "Your bars as CSV text: header timestamp,open,high,low,close,volume (epoch ms), or " +
+          "TradingView's chart export time,open,high,low,close,Volume (epoch seconds or ISO 8601). " +
+          "At most 67,108,864 characters; use ohlcv_csv_path for more."
+        ),
+        ohlcv_csv_path: z.string().optional().describe(
+          "Path to your bars CSV (same formats as ohlcv_csv, no size limit; same path rules as " +
+          "backtest_pine's ohlcv_csv_path, checked after resolving '..' and symlinks)."
+        ),
+        magnifier_ohlcv_csv: z.string().optional().describe(
+          "Optional 1-minute bars for a declared bar magnifier, in the same formats as ohlcv_csv " +
+          "and with the same 67,108,864-character limit. Cover the first chart bar's open through " +
+          "the last chart bar's close."
+        ),
+        magnifier_ohlcv_csv_path: z.string().optional().describe(
+          "Path to optional 1-minute magnifier bars (same formats and path rules as ohlcv_csv_path, " +
+          "no size limit). Pass this or magnifier_ohlcv_csv, not both."
+        ),
+      },
+    },
+    async (args) => parityToolResult(runner, args as ParityToolArgs, parityDeps),
+  );
+
+  server.registerTool(
+    "fetch_binance_ohlcv",
+    {
+      ...meta.fetch_binance_ohlcv,
+      description:
+        "Fetch OHLCV candles from Binance public API and write a backtest-ready " +
+        "CSV (header: timestamp,open,high,low,close,volume; timestamp = open time " +
+        "in UNIX ms UTC). Supports `spot` and `usdt_perp` (USDT-margined " +
+        "perpetual futures). Requests larger than 1000 bars are paginated " +
+        "automatically. Also records the symbol's instrument in <output_path>.instrument.json (lot size: " +
+        "TradingView's own reading from a measured table shipped with this server, Binance's LOT_SIZE.stepSize " +
+        "for a symbol TradingView does not list, TradingView's usual 0.001 for a listing newer than the table; " +
+        "tick size and currencies from Binance's public exchangeInfo), which backtest_pine and " +
+        "backtest_pine_grid pick up; the result's `instrument` shows what was recorded. The output path must " +
+        "live inside the MCP cwd unless PINEFORGE_ALLOW_ANYWHERE=1.",
+      inputSchema: {
+        symbol: z.string().min(2).describe("Binance symbol, e.g. 'BTCUSDT'. Use binance_symbols to validate."),
+        interval: IntervalSchema.describe(
+          "Kline interval. Spot supports 1s + 1m..1M; usdt_perp supports 1m..1M (no 1s)."
+        ),
+        market: MarketSchema.optional().describe("'spot' (default) or 'usdt_perp'."),
+        limit: z.number().int().min(1).max(100_000).optional()
+          .describe("Total bars to fetch. Default 1000. Paginated above 1000."),
+        start_time: z.number().int().nonnegative().optional()
+          .describe("UNIX ms UTC. If unset, derived from end_time/now and limit."),
+        end_time: z.number().int().nonnegative().optional()
+          .describe("UNIX ms UTC. Defaults to now."),
+        output_path: z.string().describe(
+          "Path to write the CSV (will create parent dirs as needed)."
+        ),
+      },
+    },
+    async ({ symbol, interval, market, limit, start_time, end_time, output_path }) =>
+      asTextResult(await fetchBinanceOhlcv({
+        symbol,
+        interval,
+        market: market ?? "spot",
+        limit: limit ?? 1000,
+        start_time,
+        end_time,
+        output_path,
+      })),
+  );
+
+  server.registerTool(
+    "binance_symbols",
+    {
+      ...meta.binance_symbols,
+      description:
+        "List/validate symbols available on the Binance public API for OHLCV " +
+        "fetching. Filters: `query` (substring of the symbol), `quote_asset` " +
+        "(e.g. 'USDT'), `base_asset` (e.g. 'BTC'), `status` (e.g. 'TRADING'), " +
+        "`contract_type` (futures only, e.g. 'PERPETUAL'). Results are " +
+        "cached 5 min in process. Free.",
+      inputSchema: {
+        market: MarketSchema.describe("'spot' or 'usdt_perp'."),
+        query: z.string().optional().describe("Case-insensitive substring of the symbol."),
+        quote_asset: z.string().optional().describe("Filter by quote asset (e.g. 'USDT')."),
+        base_asset: z.string().optional().describe("Filter by base asset (e.g. 'BTC')."),
+        status: z.string().optional().describe("Filter by status. 'TRADING' returns active only."),
+        contract_type: z.string().optional().describe(
+          "Futures only. 'PERPETUAL' for usdt_perp swaps."
+        ),
+        limit: z.number().int().min(1).max(2000).optional()
+          .describe("Max symbols to return. Default 200."),
+      },
+    },
+    async (args) => asTextResult(await binanceSymbols(args as SymbolsArgs)),
+  );
+
+  server.registerTool(
+    "list_engine_params",
+    {
+      ...meta.list_engine_params,
+      description:
+        "Returns the full catalog of engine knobs accepted by backtest_pine / " +
+        "backtest_pine_grid in two groups: strategy_overrides (the 9 " +
+        "strategy(...) header fields the runtime reads via " +
+        "PINEFORGE_OVERRIDES — initial_capital, pyramiding, slippage, " +
+        "commission_value, commission_type, default_qty_value, " +
+        "default_qty_type, process_orders_on_close, close_entries_rule) and " +
+        "runtime_args (input_tf, script_tf, bar_magnifier, " +
+        "magnifier_samples, magnifier_dist — args to run_backtest_full, " +
+        "NOT part of the strategy() header). Each entry is " +
+        "{key, type, enum?, description}. Does not run the engine. " +
+        "Use this to discover what knobs the engine exposes " +
+        "before issuing a backtest.",
+      inputSchema: {},
+    },
+    async () => asTextResult({
+      strategy_overrides: Object.entries(STRATEGY_OVERRIDES_CATALOG).map(([key, spec]) => ({
+        key,
+        type: spec.type,
+        ...(spec.enum ? { enum: [...spec.enum] } : {}),
+        description: spec.description,
+      })),
+      runtime_args: Object.entries(RUNTIME_ARGS_CATALOG).map(([key, spec]) => ({
+        key,
+        type: spec.type,
+        ...(spec.enum ? { enum: [...spec.enum] } : {}),
+        description: spec.description,
+      })),
+    }),
+  );
+
+  server.registerTool(
+    "list_coverage_topics",
+    {
+      ...meta.list_coverage_topics,
+      description:
+        "START HERE before writing, porting, or backtesting a Pine v6 strategy on " +
+        "PineForge. PineForge implements a SUBSET of Pine v6, so checking coverage " +
+        "first avoids a strategy that compiles but silently misbehaves vs " +
+        "TradingView. Lists every coverage topic with a one-line status " +
+        "(supported / partial / unsupported / via_transpiler) and summary, plus the " +
+        "legend (note: via_transpiler still works end-to-end; unsupported means " +
+        "refused, not compiling, stopping the run where its value is read, or " +
+        "accepted with no effect) and the coverage " +
+        "version. Statuses describe what a backtest on THIS server can do. Cheap, " +
+        "free, local — no engine run, no I/O. Then drill in with get_coverage_topic " +
+        "for one area's per-feature lists, or check_pine_feature to look up a " +
+        "single identifier.",
+      inputSchema: {},
+    },
+    async () => asTextResult(coverageIndex()),
+  );
+
+  server.registerTool(
+    "get_coverage_topic",
+    {
+      ...meta.get_coverage_topic,
+      description:
+        "Returns the full detail plus the exact supported[], partial[], " +
+        "via_transpiler[] and unsupported[] feature lists for ONE coverage topic " +
+        "id (ids from list_coverage_topics, " +
+        "e.g. 'ta', 'strategy_orders', 'request_security', " +
+        "'drawing_plotting_alerts'). Use when you are about to work in a feature " +
+        "area and need to know precisely which functions there are implemented vs " +
+        "skipped — e.g. before using request.security, the ta.* library, or " +
+        "strategy risk knobs. Unknown ids return an error marker listing the valid " +
+        "ids. Local, free, no engine run.",
+      inputSchema: {
+        topic: z.string().describe(
+          "Coverage topic id from list_coverage_topics (e.g. 'ta', " +
+          "'strategy_orders', 'request_security', 'drawing_plotting_alerts')."
+        ),
+      },
+    },
+    async ({ topic }) => asTextResult(coverageTopic(topic)),
+  );
+
+  server.registerTool(
+    "check_pine_feature",
+    {
+      ...meta.check_pine_feature,
+      description:
+        "Answer \"does PineForge support X?\" for a specific Pine v6 identifier or " +
+        "namespace (e.g. 'ta.supertrend', 'alert', 'array.new', " +
+        "'request.financial'). Use it (a) BEFORE relying on any function you are " +
+        "unsure about while writing a strategy, and (b) to DIAGNOSE a backtest that " +
+        "compiled but behaved wrong or empty — plots, tables and alerts (plot, " +
+        "bgcolor, table, alert) are accepted and produce NO effect, while line, box " +
+        "and label objects are data the strategy can read back. " +
+        "Resolves by exact feature match, then longest namespace prefix, then " +
+        "alias, returning {query, status, topic, note} where status is " +
+        "supported / partial / unsupported / via_transpiler / not_found " +
+        "(via_transpiler = works end-to-end; unsupported = refused, not compiling, " +
+        "stopping the run, or no effect) and the note quotes the catalog entry, which says what THIS " +
+        "server can and cannot do (e.g. request.security on another symbol). " +
+        "Local, free, no engine run.",
+      inputSchema: {
+        feature: z.string().describe(
+          "Pine identifier or namespace to look up, e.g. 'ta.supertrend', " +
+          "'alert', 'array.new', 'strategy.entry', 'request.dividends'."
+        ),
+      },
+    },
+    async ({ feature }) => asTextResult(checkPineFeature(feature)),
+  );
+
+  if (opts.imageTools) {
+    server.registerTool(
+      "pull_engine_image",
+      {
+        ...meta.pull_engine_image,
+        description:
+          "Run `docker pull` for the pineforge-release runtime image on the user's " +
+          "machine. Useful before the first backtest_pine call.",
+        inputSchema: {
+          image: z.string().optional().describe(
+            `Image to pull. Defaults to ${DEFAULT_IMAGE}.`
+          ),
+        },
+      },
+      async ({ image }) => asTextResult(await runner.pullImage(image ?? DEFAULT_IMAGE)),
+    );
+
+    server.registerTool(
+      "check_engine_image",
+      {
+        ...meta.check_engine_image,
+        description:
+          "Check whether the local pineforge-release Docker image is up to date " +
+          "with the registry. Compares per-platform manifest digests via " +
+          "`docker manifest inspect --verbose` (no image layers downloaded). " +
+          "Returns up_to_date + recommend_pull. With auto_pull=true, runs " +
+          "`docker pull` in the same call when the local image is stale or " +
+          "missing. Note: this is independent of " +
+          "the MCP server's own version (`@pineforge/backtest-mcp`); the MCP " +
+          "version and the engine image version evolve separately.",
+        inputSchema: {
+          image: z.string().optional().describe(
+            `Image to check. Defaults to ${DEFAULT_IMAGE}.`
+          ),
+          auto_pull: z.boolean().optional().describe(
+            "If true and the image is stale or missing, run `docker pull` in " +
+            "the same call. Default false (report only)."
+          ),
+        },
+      },
+      async ({ image, auto_pull }) =>
+        asTextResult(await runner.checkImage(image ?? DEFAULT_IMAGE, auto_pull === true)),
+    );
+  } else {
+    server.registerTool(
+      "engine_info",
+      {
+        ...meta.engine_info,
+        description:
+          "Report the bundled backtest engine: mode, baked-in flag, and version. " +
+          "This image runs the engine in-process (no host Docker daemon needed).",
+        inputSchema: {},
+      },
+      async () => asTextResult(await runner.engineInfo()),
+    );
+  }
+
+  return server;
+}
